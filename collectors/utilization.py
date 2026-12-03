@@ -29,6 +29,7 @@ from pyairtable import Api
 
 from airtable_writer import MetricSnapshot
 import alerts
+import supabase_writer
 
 
 # ── Airtable ───────────────────────────────────────────────────────────────────
@@ -128,8 +129,10 @@ def _brm_utilization(api_key: str) -> MetricSnapshot | None:
 
     overall_pct = round(total_estimated / total_rippling * 100, 2)
 
-    # 7. Persist per-tech rows to BPM Scorecard Util_Rate_Daily
+    # 7. Persist per-tech rows to BPM Scorecard Util_Rate_Daily, and the same rows
+    #    to Supabase public.util_rate_daily (read by the Company Scorecard)
     _write_to_scorecard(api_key, work_date, rippling_hours, appfolio_hours, pay_period)
+    _write_to_supabase(work_date, rippling_hours, appfolio_hours, pay_period)
 
     return MetricSnapshot(
         metric="brm_utilization_pct",
@@ -196,6 +199,31 @@ def _write_to_scorecard(api_key: str, work_date: str,
     except Exception as e:
         print(f"  [utilization/scorecard] Write failed (non-fatal): {e}")
         alerts.error("utilization/scorecard", "write to Util_Rate_Daily failed", exc=e)
+
+
+def _write_to_supabase(work_date: str, rippling_hours: dict,
+                       appfolio_hours: dict, pay_period: str) -> None:
+    """Upsert the same per-tech rows into Supabase public.util_rate_daily.
+
+    Same key as Util_Rate_Daily (YYYY-MM-DD|TechName), so re-runs for the same
+    email just overwrite. Best-effort: supabase_writer never raises.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for tech, rippling_hrs in rippling_hours.items():
+        estimated_hrs = appfolio_hours.get(tech, 0.0)
+        rows.append({
+            "external_id":     f"{work_date}|{tech}",
+            "work_date":       work_date,
+            "tech_name":       tech,
+            "estimated_hours": round(estimated_hrs, 2),
+            "rippling_hours":  round(rippling_hrs, 2),
+            "utilization_pct": round(estimated_hrs / rippling_hrs * 100, 1) if rippling_hrs else 0.0,
+            "pay_period":      pay_period,
+            "updated_at":      now,
+        })
+    supabase_writer.upsert("util_rate_daily", rows, on_conflict="external_id",
+                           label="utilization/supabase")
 
 
 # ── WO Assigned Pct ────────────────────────────────────────────────────────────
