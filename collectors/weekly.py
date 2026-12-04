@@ -5,8 +5,10 @@ Weekly metrics — written every Sunday night after Rippling sync completes.
 period_date = Monday of the prior week (the week just ended).
 
   - brm_utilization_pct : Allocated Estimated Billable Hours from Work Logs / (tech_count × 40h)
-  - wo_assigned_pct     : % of whole active meld pipeline assigned (excl. project melds)
-  - leasing_velocity    : Avg days AvailableOn→CountersignedDate for new leases (excl. renewals)
+  - wo_assigned_pct     : % of whole active meld pipeline assigned (excl. project melds),
+                          computed in Supabase coo.v_live from the ETL's public.melds
+  - leasing_velocity    : Avg days Date Activated -> Leased outcome for cycles closed that week
+                          (Atlas leasing.lease_up_cycles, computed in Supabase coo.v_weekly_leasing_velocity)
   - sla_pct             : Per-user SLA%, top 3 offenders in detail (prior Mon–Sun window)
 """
 
@@ -22,6 +24,7 @@ from pyairtable import Api
 
 from airtable_writer import MetricSnapshot, _today
 import alerts
+import supabase_writer
 
 
 AFP_BASE_ID      = os.environ.get("AFP_BASE_ID", "appg8MZ0eQP6CFyfZ")
@@ -124,30 +127,21 @@ def _brm_utilization(api_key: str, week_start_str: str, week_date: date,
 # ---------------------------------------------------------------------------
 
 def _wo_assigned(api_key: str, week_date: date) -> list[MetricSnapshot]:
-    try:
-        afp_key = os.environ.get("AFP_API_KEY") or api_key
-        all_melds = Api(afp_key).base(AFP_BASE_ID).table("Melds (Spine)").all(
-            fields=["AssignedAt", "ProjectID", "IsActive"],
-            formula="AND({IsActive}, OR({ProjectID} = '', {ProjectID} = BLANK()))",
-        )
-        total = len(all_melds)
-        assigned = sum(1 for r in all_melds
-                       if r["fields"].get("AssignedAt") not in (None, "", "None"))
-        if total > 0:
-            pct = round(assigned / total * 100, 2)
-            return [MetricSnapshot(
-                metric="wo_assigned_pct",
-                category="Weekly KPI",
-                source="Airtable",
-                value=pct,
-                secondary_value=float(total),
-                status=_assignment_status(pct),
-                period_date=week_date,
-            )]
-    except Exception as e:
-        print(f"  [weekly] wo_assigned failed: {e}")
-        alerts.error("weekly/wo_assigned", "metric not written", exc=e)
-    return []
+    """WO assigned % at the time of the weekly run, from Supabase coo.v_live."""
+    rows = supabase_writer.rpc("coo_live_metrics", label="weekly/wo_assigned")
+    row = next((r for r in rows or [] if r.get("key") == "wo_assigned_pct"), None)
+    if row is None:
+        return []
+    pct = float(row.get("value") or 0)
+    return [MetricSnapshot(
+        metric="wo_assigned_pct",
+        category="Weekly KPI",
+        source="Supabase",
+        value=pct,
+        secondary_value=float(row.get("secondary_value") or 0),
+        status=row.get("status") or _assignment_status(pct),
+        period_date=week_date,
+    )]
 
 
 # ---------------------------------------------------------------------------
@@ -157,85 +151,29 @@ def _wo_assigned(api_key: str, week_date: date) -> list[MetricSnapshot]:
 def _leasing_velocity(api_key: str, week_start: date, week_end: date,
                       week_date: date) -> list[MetricSnapshot]:
     """
-    Queries Lease-Up Cycles in the Leasing Database.
-    Velocity = Outcome Date − Date Activated for cycles that closed as 'Leased'
-    in the prior week. Renewals do not generate Lease-Up Cycles so no extra
-    exclusion is needed.
+    Computed in Supabase (coo.v_weekly_leasing_velocity over Atlas leasing.lease_up_cycles):
+    average days from Date Activated to the Leased outcome for cycles that closed in the
+    week (Mon-Sun), with the lease count. Same rule as before; the Airtable Leasing base
+    stops updating at the Dec 5 switch.
     """
-    try:
-        cycles = Api(api_key).base(LEASING_BASE_ID).table(LEASE_UP_TABLE).all(
-            fields=["Date Activated", "Outcome Date", "Outcome"],
-            formula=(
-                f"AND("
-                f"IS_AFTER({{Outcome Date}}, '{(week_start - timedelta(days=1)).isoformat()}'), "
-                f"IS_BEFORE({{Outcome Date}}, '{(week_end + timedelta(days=1)).isoformat()}'), "
-                f"{{Outcome}} = 'Leased'"
-                f")"
-            ),
-        )
-
-        cycle_count = len(cycles)
-
-        if not cycles:
-            return [MetricSnapshot(
-                metric="leasing_velocity",
-                category="Weekly KPI",
-                source="Airtable",
-                value=0.0,
-                secondary_value=0.0,
-                value_text="0 leases closed this week",
-                status="OK",
-                period_date=week_date,
-                period_end=week_end,
-            )]
-
-        days_list: list[int] = []
-        for rec in cycles:
-            f = rec["fields"]
-            activated_raw = f.get("Date Activated")
-            outcome_raw   = f.get("Outcome Date")
-            if not activated_raw or not outcome_raw:
-                continue
-            try:
-                activated_date = date.fromisoformat(activated_raw[:10])
-                outcome_date   = date.fromisoformat(outcome_raw[:10])
-                days = (outcome_date - activated_date).days
-                if 0 <= days <= 365:
-                    days_list.append(days)
-            except (ValueError, TypeError):
-                continue
-
-        if not days_list:
-            return [MetricSnapshot(
-                metric="leasing_velocity",
-                category="Weekly KPI",
-                source="Airtable",
-                value=0.0,
-                secondary_value=float(cycle_count),
-                value_text=f"{cycle_count} lease(s) closed; no Date Activated found",
-                status="Warning",
-                period_date=week_date,
-                period_end=week_end,
-            )]
-
-        avg_days = round(sum(days_list) / len(days_list), 1)
-        status = "OK" if avg_days <= 14 else ("Warning" if avg_days <= 30 else "Critical")
-        return [MetricSnapshot(
-            metric="leasing_velocity",
-            category="Weekly KPI",
-            source="Airtable",
-            value=avg_days,
-            secondary_value=float(cycle_count),
-            value_text=f"{avg_days}d avg ({cycle_count} lease(s))",
-            status=status,
-            period_date=week_date,
-            period_end=week_end,
-        )]
-
-    except Exception as e:
-        print(f"  [weekly] leasing_velocity failed: {e}")
-        alerts.error("weekly/leasing_velocity", "metric not written", exc=e)
-    return []
+    rows = supabase_writer.rpc("coo_weekly_metrics", {"p_week_of": week_start.isoformat()},
+                               label="weekly/leasing_velocity")
+    row = next((r for r in rows or [] if r.get("key") == "leasing_velocity"), None)
+    if row is None:
+        if rows is not None:
+            alerts.error("weekly/leasing_velocity", f"no leasing_velocity row for the week of {week_start}")
+        return []
+    return [MetricSnapshot(
+        metric="leasing_velocity",
+        category="Weekly KPI",
+        source="Supabase",
+        value=float(row.get("value") or 0),
+        secondary_value=float(row.get("secondary_value") or 0),
+        value_text=row.get("value_text"),
+        status=row.get("status"),
+        period_date=week_date,
+        period_end=week_end,
+    )]
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 """
 collectors/touchpoint.py
 
-Metrics from the Touchpoint Tracker table in BPM Operations Hub.
+Metrics from the Touchpoint Tracker. Since the Dec 5 Atlas switch the data is
+Atlas work.touchpoint_tracker in Supabase: the live metrics are computed there
+(coo.v_live) and repeat_offenders reads it through public.coo_touchpoints_since.
 
 Live metrics (collect_live):
   - errors_yesterday        : Open staff_error + vendor_error records (value=yesterday's new,
@@ -41,7 +43,6 @@ from collections import defaultdict
 from datetime import datetime, timezone, timedelta, date
 from difflib import get_close_matches
 
-from pyairtable import Api
 
 try:
     from zoneinfo import ZoneInfo
@@ -50,6 +51,7 @@ except ImportError:
 
 from airtable_writer import MetricSnapshot
 import alerts
+import supabase_writer
 
 
 BPM_BASE_ID = os.environ.get("BPM_BASE_ID", "apprp203tCiyHl6Dw")
@@ -133,175 +135,39 @@ def _last_touched_dt(f: dict) -> datetime | None:
 # Live metrics
 # ---------------------------------------------------------------------------
 
+def _num(v):
+    return None if v is None else float(v)
+
+
 def collect_live(api_key: str) -> list[MetricSnapshot]:
-    bpm_key = api_key
-    table   = Api(bpm_key).base(BPM_BASE_ID).table(TT_TABLE)
-
-    records = table.all(
-        fields=[
-            "Summary", "Category", "Severity", "Status", "Response Type",
-            "Date of Incident", "Assigned Reviewer", "Staff Name",
-            "Involved Parties", "Placeholder?",
-            "Last Activity Date", "Status Last Modified",
-        ],
-        formula="NOT({Placeholder?})",
-    )
-
-    now          = datetime.now(timezone.utc)
-    cutoff_48h   = now - timedelta(hours=48)
-    today_et     = datetime.now(ET).date()
-    yesterday_et = today_et - timedelta(days=1)
-
-    errors_yesterday: list[str]  = []  # open errors dated today or yesterday
-    errors_backlog: list[str]    = []  # all open errors regardless of date
-    escalations_old: list[str]   = []
-    new_esc_today: list[str]     = []
-    no_reviewer: list[str]       = []
-    cutoff_7d = today_et - timedelta(days=7)
-
-    for rec in records:
-        f       = rec.get("fields", {})
-        cat_raw = f.get("Category") or ""
-        cat     = _normalize_category(cat_raw)
-        status  = (f.get("Status", {}).get("name", "") if isinstance(f.get("Status"), dict) else f.get("Status") or "").strip()
-        summary = f.get("Summary") or rec["id"]
-        is_open = status in OPEN_STATUSES
-
-        if not is_open:
+    """The four live touchpoint metrics, computed in Supabase coo.v_live with the
+    same rules as before (open = New / Under Review / In Progress, first category,
+    escalations, 48 business-hour staleness, 2+ errors per category in 7 days)."""
+    rows = supabase_writer.rpc("coo_live_metrics", label="touchpoint/live")
+    if rows is None:
+        return []
+    by_key = {r.get("key"): r for r in rows}
+    out: list[MetricSnapshot] = []
+    for metric, category in (
+        ("errors_yesterday", "Errors"),
+        ("new_escalations_today", "Active Fires"),
+        ("escalations_untouched_48h", "Active Fires"),
+        ("repeat_errors", "Active Fires"),
+    ):
+        r = by_key.get(metric)
+        if r is None:
             continue
-
-        # --- errors (Q8: append staff names; Q9: split yesterday vs backlog) ---
-        if cat in ERROR_CATEGORIES:
-            # Staff Name is a lookup field — returns a list of name strings
-            staff_name_raw = f.get("Staff Name") or []
-            if isinstance(staff_name_raw, str):
-                staff_name_raw = [staff_name_raw]
-            staff_names = [s.strip() for s in staff_name_raw if s and str(s).strip()]
-            label = f"{summary} [{cat_raw}]"
-            if staff_names:
-                label = f"{label} — {', '.join(staff_names)}"
-
-            errors_backlog.append(label)
-
-            incident_date_str = f.get("Date of Incident")
-            if incident_date_str:
-                try:
-                    incident_date = date.fromisoformat(incident_date_str)
-                    if incident_date in (today_et, yesterday_et):
-                        errors_yesterday.append(label)
-                except ValueError:
-                    pass
-
-        # --- escalation checks ---
-        if _is_escalation(f):
-            # Q8: append Involved Parties to escalation summaries
-            involved = (f.get("Involved Parties") or "").strip()
-            esc_label = f"{summary} — {involved}" if involved else summary
-
-            # New escalations today/yesterday
-            incident_date_str = f.get("Date of Incident")
-            if incident_date_str:
-                try:
-                    incident_date = date.fromisoformat(incident_date_str)
-                    if incident_date in (today_et, yesterday_et):
-                        new_esc_today.append(esc_label)
-                except ValueError:
-                    pass
-
-            # Not touched in 48 biz-hours
-            last_dt  = _last_touched_dt(f)
-            biz_last = _effective_biz_start(last_dt) if last_dt else None
-            has_reviewer = bool(f.get("Assigned Reviewer"))
-
-            if not has_reviewer:
-                no_reviewer.append(esc_label)
-            elif biz_last and biz_last < cutoff_48h:
-                escalations_old.append(esc_label)
-
-    def _detail(items):
-        if not items:
-            return None
-        shown = items[:DETAIL_CAP]
-        tail  = f"\n… and {len(items) - DETAIL_CAP} more" if len(items) > DETAIL_CAP else ""
-        return "\n".join(shown) + tail
-
-    untouched = escalations_old + no_reviewer  # combine: stale + unassigned
-
-    # Q9: value_text for errors_yesterday
-    n_yesterday = len(errors_yesterday)
-    n_backlog   = len(errors_backlog)
-    if n_yesterday > 0:
-        errors_value_text = f"{n_yesterday} new yesterday ({n_backlog} open total)"
-    elif n_backlog > 0:
-        errors_value_text = f"{n_backlog} open total"
-    else:
-        errors_value_text = None
-
-    if n_yesterday > 0:
-        errors_status = "Critical"
-    elif n_backlog > 0:
-        errors_status = "Warning"
-    else:
-        errors_status = "OK"
-
-    # Q10: repeat_errors — count error categories with 2+ records in last 7 days
-    error_cat_counts: dict[str, int] = defaultdict(int)
-    for rec in records:
-        f        = rec.get("fields", {})
-        cat_raw  = (f.get("Category", {}).get("name", "") if isinstance(f.get("Category"), dict) else f.get("Category") or "")
-        cat      = _normalize_category(cat_raw)
-        if cat not in ERROR_CATEGORIES:
-            continue
-        date_str = f.get("Date of Incident") or ""
-        if not date_str:
-            continue
-        try:
-            d = date.fromisoformat(date_str)
-        except ValueError:
-            continue
-        if d >= cutoff_7d:
-            error_cat_counts[cat] += 1
-
-    flagged_error_cats = {c: cnt for c, cnt in error_cat_counts.items() if cnt >= 2}
-    repeat_detail_lines = [f"{c}: {cnt} in last 7d" for c, cnt in sorted(flagged_error_cats.items())]
-
-    return [
-        MetricSnapshot(
-            metric="errors_yesterday",
-            category="Errors",
-            source="Airtable",
-            value=float(n_yesterday),
-            secondary_value=float(n_backlog),
-            detail=_detail(errors_backlog),
-            value_text=errors_value_text,
-            status=errors_status,
-        ),
-        MetricSnapshot(
-            metric="new_escalations_today",
-            category="Active Fires",
-            source="Airtable",
-            value=float(len(new_esc_today)),
-            detail=_detail(new_esc_today),
-            status="Critical" if new_esc_today else "OK",
-        ),
-        MetricSnapshot(
-            metric="escalations_untouched_48h",
-            category="Active Fires",
-            source="Airtable",
-            value=float(len(untouched)),
-            secondary_value=float(len(no_reviewer)),   # how many have no reviewer at all
-            detail=_detail(untouched),
-            status=_threshold(len(untouched), warn=1, critical=3),
-        ),
-        MetricSnapshot(
-            metric="repeat_errors",
-            category="Active Fires",
-            source="Airtable",
-            value=float(len(flagged_error_cats)),
-            detail="\n".join(repeat_detail_lines) if repeat_detail_lines else None,
-            status=_threshold(len(flagged_error_cats), warn=1, critical=2),
-        ),
-    ]
+        out.append(MetricSnapshot(
+            metric=metric,
+            category=category,
+            source="Supabase",
+            value=_num(r.get("value")),
+            secondary_value=_num(r.get("secondary_value")),
+            value_text=r.get("value_text"),
+            detail=r.get("detail"),
+            status=r.get("status"),
+        ))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -324,32 +190,27 @@ def collect_weekly(api_key: str) -> list[MetricSnapshot]:
     week_date = (now - timedelta(days=days_since_monday + 7)).date()
     week_end  = week_date + timedelta(days=6)
 
-    # Fetch all TT records from last 90 days
-    tt_table = Api(bpm_key).base(BPM_BASE_ID).table(TT_TABLE)
-    records  = tt_table.all(
-        fields=[
-            "Category", "Status", "Date of Incident",
-            "Staff Name", "Involved Parties", "Placeholder?",
-        ],
-        formula=f"AND(NOT({{Placeholder?}}), IS_AFTER({{Date of Incident}}, '{cutoff_90}'))",
-    )
+    # Touchpoints from the last 90 days: Atlas work.touchpoint_tracker in Supabase
+    # (the Airtable Touchpoint Tracker stops updating at the Dec 5 switch)
+    records = supabase_writer.rpc("coo_touchpoints_since", {"p_since": cutoff_90},
+                                  label="touchpoint/repeat_offenders")
+    if records is None:
+        return []
 
-    # Load vendor names from Appfolio for fuzzy matching
+    # Active PropertyMeld vendor names for fuzzy matching
     vendor_names = _load_vendor_names(afp_key)
 
     # Collect (entity_key, category, date_str) tuples
     incidents: list[tuple[str, str, str]] = []
 
     for rec in records:
-        f       = rec.get("fields", {})
-        cat_raw = f.get("Category") or ""
-        cat     = _normalize_category(cat_raw)
-        date_str = f.get("Date of Incident") or ""
+        cat      = rec.get("cat1") or ""
+        date_str = rec.get("incident_date") or ""
 
         if not date_str or cat == "process_failure":
             continue
 
-        entities = _extract_entities(f, cat, vendor_names, bpm_key)
+        entities = _extract_entities(rec, cat, vendor_names, bpm_key)
         for entity in entities:
             incidents.append((entity, cat, date_str))
 
@@ -381,7 +242,7 @@ def collect_weekly(api_key: str) -> list[MetricSnapshot]:
     return [MetricSnapshot(
         metric="repeat_offenders",
         category="Errors",
-        source="Airtable",
+        source="Supabase",
         value=float(len(flagged)),
         detail="\n".join(detail_lines[:DETAIL_CAP]) if detail_lines else None,
         status=_threshold(len(flagged), warn=1, critical=3),
@@ -399,8 +260,8 @@ def _extract_entities(f: dict, cat: str, vendor_names: list[str], api_key: str) 
     entities = []
 
     if cat == "staff_error":
-        # Use Staff Name lookup field (returns list of name strings)
-        staff_name_raw = f.get("Staff Name") or []
+        # Involved staff names (list of strings)
+        staff_name_raw = f.get("staff_names") or []
         if isinstance(staff_name_raw, str):
             staff_name_raw = [staff_name_raw]
         for name in staff_name_raw:
@@ -410,7 +271,7 @@ def _extract_entities(f: dict, cat: str, vendor_names: list[str], api_key: str) 
 
     elif cat == "vendor_error":
         # Fuzzy match Involved Parties text against known vendor names
-        raw = (f.get("Involved Parties") or "").strip()
+        raw = (f.get("involved_parties") or "").strip()
         if raw and vendor_names:
             matched = get_close_matches(raw, vendor_names, n=1, cutoff=VENDOR_MATCH_CUTOFF)
             entities.append(matched[0] if matched else raw)
@@ -419,7 +280,7 @@ def _extract_entities(f: dict, cat: str, vendor_names: list[str], api_key: str) 
 
     elif cat in ("owner_concern", "resident_concern"):
         # Use Involved Parties free text (normalize whitespace)
-        raw = (f.get("Involved Parties") or "").strip()
+        raw = (f.get("involved_parties") or "").strip()
         if raw:
             # Normalize: lowercase, collapse whitespace
             normalized = re.sub(r"\s+", " ", raw.lower()).strip()
@@ -429,21 +290,12 @@ def _extract_entities(f: dict, cat: str, vendor_names: list[str], api_key: str) 
 
 
 def _load_vendor_names(afp_key: str) -> list[str]:
-    """Fetch vendor names from Vendors (Spine) in Appfolio Database for fuzzy matching."""
-    try:
-        vendors = Api(afp_key).base(AFP_BASE_ID).table("Vendors (Spine)").all(
-            fields=["VendorName"],
-            formula="{IsActive}",
-        )
-        return [
-            rec["fields"]["VendorName"].strip()
-            for rec in vendors
-            if rec.get("fields", {}).get("VendorName")
-        ]
-    except Exception as e:
-        print(f"  [touchpoint] Could not load vendor names: {e}")
-        alerts.error("touchpoint", "could not load vendor names - vendor matching ran without them", exc=e)
+    """Active PropertyMeld vendor names (Supabase public.vendors, from the ETL) for fuzzy matching."""
+    names = supabase_writer.rpc("coo_vendor_names", label="touchpoint/vendor_names")
+    if names is None:
+        print("  [touchpoint] Could not load vendor names - vendor matching ran without them")
         return []
+    return [str(n).strip() for n in names if n and str(n).strip()]
 
 
 # ---------------------------------------------------------------------------

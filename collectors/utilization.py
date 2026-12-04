@@ -229,31 +229,20 @@ def _write_to_supabase(work_date: str, rippling_hours: dict,
 # ── WO Assigned Pct ────────────────────────────────────────────────────────────
 
 def _wo_assigned(api_key: str) -> list[MetricSnapshot]:
-    afp_key = os.environ.get("AFP_API_KEY") or api_key
-    table = Api(afp_key).base(AFP_BASE_ID).table("Melds (Spine)")
-
-    all_melds = table.all(
-        fields=["AssignedAt", "ProjectID", "IsActive"],
-        formula="AND({IsActive}, OR({ProjectID} = '', {ProjectID} = BLANK()))",
-    )
-
-    total_melds   = len(all_melds)
-    assigned_melds = sum(
-        1 for rec in all_melds
-        if rec.get("fields", {}).get("AssignedAt") not in (None, "", "None")
-    )
-
-    if total_melds == 0:
+    """WO assigned %, computed in Supabase coo.v_live from the ETL's public.melds:
+    active melds without a project that have an assignment time."""
+    rows = supabase_writer.rpc("coo_live_metrics", label="utilization/wo_assigned")
+    row = next((r for r in rows or [] if r.get("key") == "wo_assigned_pct"), None)
+    if row is None:
         return []
-
-    pct = round(assigned_melds / total_melds * 100, 2)
+    pct = float(row.get("value") or 0)
     return [MetricSnapshot(
         metric="wo_assigned_pct",
         category="Weekly KPI",
-        source="Airtable",
+        source="Supabase",
         value=pct,
-        secondary_value=float(total_melds),
-        status=_assignment_status(pct),
+        secondary_value=float(row.get("secondary_value") or 0),
+        status=row.get("status") or _assignment_status(pct),
     )]
 
 

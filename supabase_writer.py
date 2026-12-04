@@ -1,8 +1,9 @@
 """
 supabase_writer.py
 
-Small PostgREST client for writing coo_dash data to Supabase (the same project
-the AppfolioDB_ETL writes to). Uses SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY
+Small PostgREST client for coo_dash: writes rows to Supabase (the same project
+the AppfolioDB_ETL writes to) and calls the public.coo_* functions that compute
+metrics there. Uses SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY
 from .env - the same names the ETL uses.
 
 Every call is best-effort: a failure is printed and emailed through
@@ -68,3 +69,35 @@ def upsert(table: str, rows: list[dict], on_conflict: str, *,
         return 0
     print(f"  [{name}] {len(rows)} row(s) upserted -> {schema}.{table}")
     return len(rows)
+
+
+def rpc(fn: str, params: dict | None = None, *, label: str | None = None) -> list | None:
+    """Call the Supabase function public.<fn> and return its rows.
+
+    Returns None when Supabase is not configured or the call fails (printed and
+    emailed through alerts.error); never raises.
+    """
+    name = label or f"supabase/rpc/{fn}"
+    cfg = _config()
+    if cfg is None:
+        print(f"  [{name}] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set - skipped")
+        return None
+    url, key = cfg
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(f"{url}/rest/v1/rpc/{fn}", json=params or {},
+                             headers=headers, timeout=TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        body = getattr(getattr(exc, "response", None), "text", "") or ""
+        print(f"  [{name}] call FAILED: {exc} {body[:300]}")
+        alerts.error(name, f"Supabase function {fn} failed", exc=exc, detail=body[:2000] or None)
+        return None
+    if isinstance(data, list):
+        return data
+    return [] if data is None else [data]
