@@ -20,14 +20,12 @@ from datetime import datetime, timezone, timedelta, date
 
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pyairtable import Api
 
 from airtable_writer import MetricSnapshot, _today
 import alerts
 import supabase_writer
 
 
-AFP_BASE_ID      = os.environ.get("AFP_BASE_ID", "appg8MZ0eQP6CFyfZ")
 LEASING_BASE_ID  = "appAZr2BlFWD11rSQ"   # Leasing Database
 LEASE_UP_TABLE   = "tblGdXesu731CLnBF"   # Lease-Up Cycles
 MISSIVE_TOKEN    = os.environ.get("MISSIVE_TOKEN", "")
@@ -55,30 +53,28 @@ def collect(api_key: str) -> list[MetricSnapshot]:
 
 
 # ---------------------------------------------------------------------------
-# BRM Utilization — Work Logs only (Allocated Estimated Billable Hours)
+# BRM Utilization — allocated estimated billable hours from Supabase (coo.v_work_log_allocation)
 # ---------------------------------------------------------------------------
 
 def _brm_utilization(api_key: str, week_start_str: str, week_date: date,
                      week_end_str: str) -> list[MetricSnapshot]:
     week_end_date = date.fromisoformat(week_end_str)
     try:
-        afp_key = os.environ.get("AFP_API_KEY") or api_key
-        logs = Api(afp_key).base(AFP_BASE_ID).table("Work Logs").all(
-            fields=["Allocated Estimated Billable Hours", "TechName"],
-            formula=(
-                f"AND("
-                f"IS_AFTER({{CheckIn}}, '{week_start_str}'), "
-                f"IS_BEFORE({{CheckIn}}, '{week_end_str}')"
-                f")"
-            ),
+        # Work logs checked in after Monday 00:00 UTC and before Sunday 00:00 UTC, the same
+        # window as the old Airtable IS_AFTER / IS_BEFORE filter.
+        rows = supabase_writer.rpc(
+            "coo_brm_estimated_hours",
+            {"p_from": f"{week_start_str}T00:00:00Z", "p_to": f"{week_end_str}T00:00:00Z"},
+            label="weekly/brm_utilization",
         )
+        if rows is None:
+            return []
 
         # Sum billed hours and break down by tech
         tech_hours: dict[str, float] = {}
-        for rec in logs:
-            f = rec["fields"]
-            hrs = float(f.get("Allocated Estimated Billable Hours") or 0)
-            tech = (f.get("TechName") or "Unknown").strip()
+        for r in rows:
+            hrs = float(r.get("estimated_hours") or 0)
+            tech = (r.get("tech_name") or "Unknown").strip()
             tech_hours[tech] = tech_hours.get(tech, 0) + hrs
 
         total_billed = sum(tech_hours.values())
@@ -93,7 +89,7 @@ def _brm_utilization(api_key: str, week_start_str: str, week_date: date,
             return [MetricSnapshot(
                 metric="brm_utilization_pct",
                 category="Weekly KPI",
-                source="Airtable",
+                source="Supabase",
                 value=pct,
                 secondary_value=total_billed,
                 target=BRM_TARGET_PCT,
@@ -107,7 +103,7 @@ def _brm_utilization(api_key: str, week_start_str: str, week_date: date,
             return [MetricSnapshot(
                 metric="brm_utilization_pct",
                 category="Weekly KPI",
-                source="Airtable",
+                source="Supabase",
                 value=total_billed,
                 target=BRM_TARGET_PCT,
                 value_text=f"{total_billed:.1f}h billed (set BRM_TECH_COUNT for %)",

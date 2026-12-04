@@ -19,7 +19,7 @@ import csv
 import io
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -33,15 +33,10 @@ import supabase_writer
 
 
 # ── Airtable ───────────────────────────────────────────────────────────────────
-AFP_BASE_ID = os.environ.get("AFP_BASE_ID", "appg8MZ0eQP6CFyfZ")
 
 SC_BASE_ID  = "apppMJM2hsqCeNpNo"   # BPM Scorecard (Parabola-Less)
 SC_TABLE_ID = "tblcDfpkYOF9MgKpA"   # Util_Rate_Daily
 
-WORKLOGS_TABLE  = "Work Logs"
-FIELD_TECH      = "fldDXhR9MBkHcHrLF"   # tech name (string)
-FIELD_DATE      = "fldbkiufmk4CmzEjW"   # work date "YYYY-MM-DD"
-FIELD_ALLOC_HRS = "fldaeEYn9RzdMLVQg"   # Allocated Estimated Billable Hours
 
 # ── Missive ────────────────────────────────────────────────────────────────────
 MISSIVE_BASE      = "https://public.missiveapp.com/v1"
@@ -314,21 +309,23 @@ def _parse_rippling_csv(raw: str) -> tuple[dict[str, float], str]:
 # ── AppFolio helpers ───────────────────────────────────────────────────────────
 
 def _fetch_appfolio_hours(api_key: str, work_date: str) -> dict[str, float]:
-    """Returns {tech_name: sum_allocated_estimated_billable_hours} for work_date."""
-    afp_key = os.environ.get("AFP_API_KEY") or api_key
-    table   = Api(afp_key).base(AFP_BASE_ID).table(WORKLOGS_TABLE)
-
-    records = table.all(
-        fields=[FIELD_TECH, FIELD_DATE, FIELD_ALLOC_HRS],
-        formula=f"{{fldbkiufmk4CmzEjW}} = '{work_date}'",
-        use_field_ids=True,
+    """Returns {tech_name: allocated estimated billable hours} for work_date, the UTC date of
+    the work logs' check-in, from Supabase coo.v_work_log_allocation (same rule as the Airtable
+    Work Logs field Allocated Estimated Billable Hours). Raises if Supabase can't be read."""
+    day = datetime.strptime(work_date, "%Y-%m-%d")
+    rows = supabase_writer.rpc(
+        "coo_brm_estimated_hours",
+        {"p_from": f"{work_date}T00:00:00Z",
+         "p_to": f"{(day + timedelta(days=1)).strftime('%Y-%m-%d')}T00:00:00Z"},
+        label="utilization/estimated_hours",
     )
+    if rows is None:
+        raise RuntimeError("Supabase function coo_brm_estimated_hours failed")
 
     totals: dict[str, float] = {}
-    for rec in records:
-        f    = rec["fields"]
-        tech = f.get(FIELD_TECH)
-        hrs  = f.get(FIELD_ALLOC_HRS)
+    for r in rows:
+        tech = (r.get("tech_name") or "").strip()
+        hrs  = r.get("estimated_hours")
         if not tech or hrs is None:
             continue
         totals[tech] = totals.get(tech, 0.0) + float(hrs)
