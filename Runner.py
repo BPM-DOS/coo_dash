@@ -3,6 +3,7 @@
 Runner.py — Live metrics
 ========================
 Runs every 30 minutes via cron. Overwrites live metric rows in COO Live Metrics.
+The Missive and Rippling numbers also go to Supabase coo.metric_values.
 
 Cron:
     */30 * * * * flock -n /tmp/coo_live.lock python /root/coo_dash/Runner.py >> /var/log/coo_live.log 2>&1
@@ -32,6 +33,7 @@ monitor = alerts.start(
 
 from airtable_writer import LiveWriter
 from collectors import live, touchpoint, utilization
+import supabase_writer
 
 AIRTABLE_API_KEY = os.environ.get("AIRTABLE_API_KEY")
 if not AIRTABLE_API_KEY:
@@ -61,6 +63,8 @@ def main():
     snapshots += run_collector("utilization", utilization.collect,     AIRTABLE_API_KEY)
 
     if snapshots:
+        # Supabase first: it never raises, so an Airtable failure can't stop it.
+        supabase_writer.save_metrics(snapshots, "live")
         writer = LiveWriter(api_key=AIRTABLE_API_KEY)
         result = writer.upsert(snapshots)
         print(f"  Upserted: {result['upserted']} ({result['created']} created, {result['updated']} updated)")

@@ -4,6 +4,7 @@ weekly_runner.py — Weekly metrics
 ===================================
 Runs every Sunday night AFTER rippling_sync.py has written worked hours
 to the Scorecard. Writes to COO Weekly Metrics (time-series, one row per metric per week).
+The Missive, Rippling and repeat-offender numbers also go to Supabase coo.metric_values.
 
 Cron (Sunday 9pm, after rippling_sync at 8pm):
     0 21 * * 0 flock -n /tmp/coo_weekly.lock python /root/coo_dash/weekly_runner.py >> /var/log/coo_weekly.log 2>&1
@@ -33,6 +34,7 @@ monitor = alerts.start(
 
 from airtable_writer import WeeklyWriter
 from collectors import weekly, touchpoint
+import supabase_writer
 
 AIRTABLE_API_KEY = os.environ.get("AIRTABLE_API_KEY")
 if not AIRTABLE_API_KEY:
@@ -61,6 +63,8 @@ def main():
     snapshots += run_collector("touchpoint", touchpoint.collect_weekly,   AIRTABLE_API_KEY)
 
     if snapshots:
+        # Supabase first: it never raises, so an Airtable failure can't stop it.
+        supabase_writer.save_metrics(snapshots, "weekly")
         writer = WeeklyWriter(api_key=AIRTABLE_API_KEY)
         result = writer.upsert(snapshots)
         print(f"  Upserted: {result['upserted']} ({result['created']} created, {result['updated']} updated)")
